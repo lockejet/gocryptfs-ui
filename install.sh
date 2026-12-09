@@ -21,6 +21,16 @@ INSTALL_WEB=1    # 是否一并安装 gocryptfs-web（--no-web 关闭）
 RELEASE_BASE=""  # 覆盖 Release 下载根（镜像/离线测试）
 RELEASE_VER=""
 DEPS_CHECK=1
+# systemd 常驻服务（默认在安装时配置并启用；--no-service 关闭）
+DO_SERVICE=1
+case "${GOCRYPTFS_UI_SERVICE:-1}" in
+    0|false|no|off) DO_SERVICE=0 ;;
+esac
+SERVICE_SCOPE="${GOCRYPTFS_UI_SERVICE_SCOPE:-auto}"   # auto / user / system
+SERVICE_EXTRA_ARGS="${GOCRYPTFS_UI_SERVICE_EXTRA_ARGS:-}"  # 追加到 ExecStart 的参数
+SERVICE_NO_START=0
+SYSTEMCTL_BIN="${SYSTEMCTL:-systemctl}"            # 测试时可用 stub 覆盖
+SYSTEMD_SYSTEM_DIR="${GOCRYPTFS_UI_SYSTEMD_DIR:-/etc/systemd/system}"  # 测试可覆盖
 
 usage() {
     cat <<'USAGE_EOF'
@@ -50,6 +60,19 @@ Mode and uninstall:
   # (no symlink, no lib/ directory). --link-cli / --no-link-cli are accepted
   # for backwards compatibility but are now no-ops.
 
+systemd service (installed and started by default):
+  --service             configure + enable gocryptfs-web.service (default)
+  --no-service          do not touch systemd
+  --service-scope user|system
+                        where to install the unit (default: auto — system for
+                        --system/--prefix under /usr or /opt, user otherwise)
+  --service-extra-args ARGS
+                        extra gocryptfs-web arguments appended to ExecStart,
+                        e.g. --service-extra-args "--trust-proxy"
+  --service-no-start    write + enable the unit but do not start it now
+  # The web UI listens on 127.0.0.1:30032 by default and is meant to be put
+  # behind a reverse proxy (see docs/deploy.md).
+
   # no source/toolchain needed (GitHub Release asset):
   curl -LsSf https://github.com/lockejet/gocryptfs-ui/releases/latest/download/gocryptfs-ui-install.sh \
     | sh -s -- --system
@@ -78,6 +101,13 @@ while [ $# -gt 0 ]; do
         --link-cli|--no-link-cli) : ;;   # 兼容旧参数：单文件 CLI 现在总是装为普通文件
         --no-deps-check) DEPS_CHECK=0 ;;
         --no-web)        INSTALL_WEB=0 ;;
+        --service)       DO_SERVICE=1 ;;
+        --no-service)    DO_SERVICE=0 ;;
+        --service-scope) SERVICE_SCOPE="${2:?--service-scope needs user|system|auto}"; shift ;;
+        --service-scope=*) SERVICE_SCOPE="${1#--service-scope=}" ;;
+        --service-extra-args) SERVICE_EXTRA_ARGS="${2:?--service-extra-args needs a string}"; shift ;;
+        --service-extra-args=*) SERVICE_EXTRA_ARGS="${1#--service-extra-args=}" ;;
+        --service-no-start) SERVICE_NO_START=1 ;;
         --release-base)  RELEASE_BASE="${2:?--release-base needs a URL}"; shift ;;
         --release-base=*) RELEASE_BASE="${1#--release-base=}" ;;
         -h|--help)       usage; exit 0 ;;
@@ -90,6 +120,11 @@ case "$PREFIX" in
     ""|"/") echo "[!] invalid PREFIX: '${PREFIX}'" >&2; exit 1 ;;
 esac
 PREFIX="${PREFIX%/}"
+
+case "$SERVICE_SCOPE" in
+    auto|user|system) ;;
+    *) echo "[!] invalid --service-scope: '$SERVICE_SCOPE' (expected: user, system, auto)" >&2; exit 2 ;;
+esac
 
 BINDIR="$PREFIX/bin"
 SHAREDIR="$PREFIX/share/gocryptfs-ui"
@@ -132,6 +167,229 @@ fi
 
 priv() { if [ -n "$SUDO" ]; then sudo "$@"; else "$@"; fi; }
 
+# ------------------------------------------------------------
+# systemd 常驻服务（gocryptfs-web）
+# 安装时默认配置并启用；--no-service 关闭，--uninstall 时自动移除。
+# ------------------------------------------------------------
+svc_user() {  # 服务以谁的身份运行：sudo 安装时取 SUDO_USER，否则当前用户
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        printf '%s' "$SUDO_USER"
+    else
+        id -un
+    fi
+}
+
+svc_home() {  # 该用户的家目录（当前用户用 $HOME，保证测试/home 隔离可生效）
+    u="$(svc_user)"
+    if [ "$u" = "$(id -un)" ]; then
+        printf '%s' "$HOME"
+    else
+        h="$(getent passwd "$u" 2>/dev/null | cut -d: -f6 || true)"
+        [ -n "$h" ] || h="$HOME"
+        printf '%s' "$h"
+    fi
+}
+
+svc_group() {
+    u="$(svc_user)"
+    g="$(id -gn "$u" 2>/dev/null || true)"
+    [ -n "$g" ] || g="$(id -gn)"
+    printf '%s' "$g"
+}
+
+resolve_service_scope() {
+    [ "$SERVICE_SCOPE" = "auto" ] || return 0
+    case "$PREFIX" in
+        /usr|/usr/local|/opt/*) SERVICE_SCOPE="system" ;;
+        *) SERVICE_SCOPE="user" ;;
+    esac
+}
+
+service_unit_dir_for() {  # service_unit_dir_for user|system
+    if [ "$1" = "system" ]; then
+        printf '%s' "$SYSTEMD_SYSTEM_DIR"
+    else
+        if [ "$(svc_user)" = "$(id -un)" ] && [ -n "${XDG_CONFIG_HOME:-}" ]; then
+            printf '%s/systemd/user' "$XDG_CONFIG_HOME"
+        else
+            printf '%s/.config/systemd/user' "$(svc_home)"
+        fi
+    fi
+}
+
+svc_priv() {  # 需要 root 的服务操作（安装器本身可能以普通用户运行）
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+        return $?
+    fi
+    if command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+        return $?
+    fi
+    return 1
+}
+
+svc_systemctl() {
+    if [ "$SERVICE_SCOPE" = "system" ]; then
+        svc_priv "$SYSTEMCTL_BIN" "$@"
+    else
+        "$SYSTEMCTL_BIN" --user "$@"
+    fi
+}
+
+service_exec_args() {
+    args="--listen 127.0.0.1:30032"
+    if [ -n "$SERVICE_EXTRA_ARGS" ]; then
+        args="$args $SERVICE_EXTRA_ARGS"
+    fi
+    printf '%s' "$args"
+}
+
+render_service_unit() {
+    home="$(svc_home)"
+    printf '[Unit]\n'
+    printf 'Description=gocryptfs-ui Web UI (gocryptfs-web)\n'
+    printf 'Documentation=https://github.com/%s\n' "$REPO"
+    printf 'After=network-online.target\n'
+    printf 'Wants=network-online.target\n'
+    printf '\n[Service]\n'
+    printf 'Type=simple\n'
+    if [ "$SERVICE_SCOPE" = "system" ]; then
+        printf 'User=%s\n' "$(svc_user)"
+        printf 'Group=%s\n' "$(svc_group)"
+        printf 'Environment=HOME=%s\n' "$home"
+        printf 'WorkingDirectory=%s\n' "$home"
+    else
+        printf 'WorkingDirectory=%s\n' "$home"
+    fi
+    printf 'ExecStart=%s/gocryptfs-web %s\n' "$BINDIR" "$(service_exec_args)"
+    printf 'Restart=on-failure\n'
+    printf 'RestartSec=2\n'
+    printf 'TimeoutStopSec=30\n'
+    printf '# 不启用 mount namespace 相关硬化：fusermount 需要 setuid，\n'
+    printf '# 且沙箱内的挂载/卸载会失败或对主机不可见。\n'
+    printf 'NoNewPrivileges=no\n'
+    printf 'PrivateTmp=no\n'
+    printf 'ProtectSystem=no\n'
+    printf 'ProtectHome=no\n'
+    printf '\n[Install]\n'
+    if [ "$SERVICE_SCOPE" = "system" ]; then
+        printf 'WantedBy=multi-user.target\n'
+    else
+        printf 'WantedBy=default.target\n'
+    fi
+}
+
+install_service() {
+    if [ "$DO_SERVICE" -ne 1 ]; then
+        echo "[i] systemd service: skipped (--no-service)"
+        return 0
+    fi
+    if [ "$INSTALL_WEB" != "1" ] || [ ! -x "$BINDIR/gocryptfs-web" ]; then
+        echo "[i] systemd service: skipped (gocryptfs-web not installed)"
+        return 0
+    fi
+    resolve_service_scope
+    unit_dir="$(service_unit_dir_for "$SERVICE_SCOPE")"
+    unit_path="$unit_dir/gocryptfs-web.service"
+    echo ""
+    echo "==> configuring systemd service ($SERVICE_SCOPE): $unit_path"
+
+    # 用户级单元需要 session bus；不能连接时仍然写好 unit，并给出手动命令。
+    if [ "$SERVICE_SCOPE" = "user" ]; then
+        if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+            XDG_RUNTIME_DIR="/run/user/$(id -u)"
+            export XDG_RUNTIME_DIR
+        fi
+        if [ -S "$XDG_RUNTIME_DIR/bus" ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+            export DBUS_SESSION_BUS_ADDRESS
+        fi
+    fi
+
+    if [ "$SERVICE_SCOPE" = "system" ]; then
+        svc_priv mkdir -p "$unit_dir" || { echo "[!] cannot create $unit_dir (need root/sudo); service not configured" >&2; return 0; }
+    else
+        mkdir -p "$unit_dir" || { echo "[!] cannot create $unit_dir; service not configured" >&2; return 0; }
+    fi
+
+    # 升级场景：旧单元先停下并备份一份到临时目录（不进入安装清单）
+    if [ -f "$unit_path" ]; then
+        svc_systemctl stop "gocryptfs-web" >/dev/null 2>&1 || true
+        if [ "$SERVICE_SCOPE" = "system" ]; then
+            svc_priv cp -f "$unit_path" "$STAGE/gocryptfs-web.service.old" 2>/dev/null || true
+        else
+            cp -f "$unit_path" "$STAGE/gocryptfs-web.service.old" 2>/dev/null || true
+        fi
+    fi
+
+    render_service_unit > "$STAGE/gocryptfs-web.service"
+    if [ "$SERVICE_SCOPE" = "system" ]; then
+        svc_priv cp -f "$STAGE/gocryptfs-web.service" "$unit_path" || { echo "[!] failed to write $unit_path" >&2; return 0; }
+        svc_priv chmod 0644 "$unit_path" 2>/dev/null || true
+    else
+        cp -f "$STAGE/gocryptfs-web.service" "$unit_path" || { echo "[!] failed to write $unit_path" >&2; return 0; }
+        chmod 0644 "$unit_path" 2>/dev/null || true
+    fi
+    echo "[OK] unit written: $unit_path"
+
+    if ! svc_systemctl daemon-reload; then
+        echo "[!] systemctl daemon-reload failed; service was not enabled/started" >&2
+        return 0
+    fi
+    if ! svc_systemctl enable "gocryptfs-web"; then
+        echo "[!] systemctl enable failed" >&2
+    fi
+    if [ "$SERVICE_NO_START" -eq 1 ]; then
+        echo "[i] unit enabled but not started yet (--service-no-start)"
+        return 0
+    fi
+    if svc_systemctl restart "gocryptfs-web"; then
+        echo "[OK] service started: gocryptfs-web"
+        echo "    Web UI: http://127.0.0.1:30032 (behind a reverse proxy: add --service-extra-args \"--trust-proxy\")"
+    else
+        echo "[!] failed to start gocryptfs-web; inspect: journalctl -u gocryptfs-web -n 50" >&2
+    fi
+    if [ "$SERVICE_SCOPE" = "user" ]; then
+        echo "[i] 让服务在开机后（无需登录）启动，请执行一次："
+        echo "      sudo loginctl enable-linger $(id -un)"
+    else
+        echo "[i] 查看状态： systemctl status gocryptfs-web"
+    fi
+}
+
+remove_one_unit() {  # remove_one_unit user|system
+    sc="$1"
+    p="$(service_unit_dir_for "$sc")/gocryptfs-web.service"
+    [ -e "$p" ] || return 0
+    if [ "$sc" = "system" ] && [ "$(id -u)" -ne 0 ]; then
+        # 只移除指向本次安装前缀的单元，避免误删别处安装
+        grep -q "ExecStart=$BINDIR/gocryptfs-web" "$p" 2>/dev/null || {
+            echo "  [i] skip unrelated system unit: $p"
+            return 0
+        }
+    fi
+    old_scope="$SERVICE_SCOPE"
+    SERVICE_SCOPE="$sc"
+    svc_systemctl stop "gocryptfs-web" >/dev/null 2>&1 || true
+    svc_systemctl disable "gocryptfs-web" >/dev/null 2>&1 || true
+    svc_systemctl daemon-reload >/dev/null 2>&1 || true
+    SERVICE_SCOPE="$old_scope"
+    if [ "$sc" = "system" ]; then
+        svc_priv rm -f "$p" 2>/dev/null || true
+    else
+        rm -f "$p" 2>/dev/null || true
+    fi
+    echo "  removed unit: $p"
+}
+
+remove_service_units() {
+    echo "==> removing systemd units"
+    remove_one_unit user
+    remove_one_unit system
+}
+
+
 STAGE="$(mktemp -d)"
 DL=""
 cleanup() { rm -rf "$STAGE"; if [ -n "$DL" ]; then rm -rf "$DL"; fi; }
@@ -169,6 +427,8 @@ json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 # ------------------------------------------------------------
 if [ "$UNINSTALL" -eq 1 ]; then
     echo "==> uninstalling (PREFIX=$PREFIX)"
+    # 先停服务再删二进制；system 与 user 两种 unit 都尝试移除（只删指向本前缀的 system unit）
+    remove_service_units
     removed=0
     # 新版清单在 share/<app>/install；≤0.8 的旧清单在 lib/gocryptfs-ui
     manifest_files=""
@@ -499,6 +759,9 @@ if [ "$DEPS_CHECK" -eq 1 ]; then
     fi
 fi
 
+# ---- systemd 常驻服务（默认启用；--no-service 关闭）----
+install_service
+
 echo ""
 echo "[OK] installed (source: $SOURCE_DESC, version: $BIN_VERSION)"
 echo "  TUI:  $BINDIR/gocryptfs-tui"
@@ -511,6 +774,9 @@ else
     echo "  CLI:  (embedded backend only; extracted to the data dir on first run)"
 fi
 echo "  manifest: $MANIFEST"
+if [ "$DO_SERVICE" -eq 1 ] && [ -x "$BINDIR/gocryptfs-web" ] && [ "$SERVICE_SCOPE" != "auto" ]; then
+    echo "  Service: gocryptfs-web.service ($SERVICE_SCOPE scope; systemctl status gocryptfs-web)"
+fi
 echo ""
 echo "==> installed files"
 find "$INSTALL_META" -type f | sort

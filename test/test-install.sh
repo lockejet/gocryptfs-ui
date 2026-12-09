@@ -12,6 +12,10 @@
 #   * --from-release 的参数解析（不实际下载：用 --no-deps-check + 非法版本快速失败）
 set -uo pipefail
 
+# 默认关闭 systemd 服务配置（避免测试机/开发机真的去动 systemd）；
+# 服务相关用例在最后一节用 stub systemctl 单独验证。
+export GOCRYPTFS_UI_SERVICE=0
+
 SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -P "$SCRIPT_DIR/.." && pwd)"
 cd "$PROJECT_ROOT"
@@ -245,6 +249,79 @@ rm -rf "$TMP/en"
 out="$(sh "$INSTALL" --prefix "$TMP/en" --no-build --no-deps-check 2>&1; sh "$INSTALL" --uninstall --prefix "$TMP/en" 2>&1)"
 if printf '%s' "$out" | LC_ALL=C grep -qP '\p{Han}'; then v=0; else v=1; fi
 check "安装/卸载输出无中文" "1" "$v"
+
+# ---- 9. systemd 常驻服务（默认启用；用 stub systemctl + 假 HOME 隔离）----
+SVC="$TMP/svc"
+mkdir -p "$SVC/home" "$SVC/home-noweb" "$SVC/home-noargs" "$SVC/run"
+cat > "$SVC/systemctl" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$SVC_LOG"
+exit 0
+STUB
+chmod +x "$SVC/systemctl"
+
+PS="$TMP/svc-prefix"
+: > "$SVC/calls.log"
+env HOME="$SVC/home" XDG_RUNTIME_DIR="$SVC/run" SYSTEMCTL="$SVC/systemctl" SVC_LOG="$SVC/calls.log" \
+    GOCRYPTFS_UI_SERVICE=1 sh "$INSTALL" --prefix "$PS" --no-build --no-deps-check >/dev/null 2>&1
+UNIT="$SVC/home/.config/systemd/user/gocryptfs-web.service"
+check "服务: user unit 已写入" "yes" "$(exists "$UNIT")"
+check "服务: ExecStart 指向安装前缀" "yes" \
+    "$(grep -q "^ExecStart=$PS/bin/gocryptfs-web --listen 127.0.0.1:30032$" "$UNIT" && echo yes || echo no)"
+check "服务: WantedBy=default.target" "yes" \
+    "$(grep -qx 'WantedBy=default.target' "$UNIT" && echo yes || echo no)"
+check "服务: 不含 User= (user scope)" "no" \
+    "$(grep -q '^User=' "$UNIT" && echo yes || echo no)"
+check "服务: 关闭 mount namespace 硬化" "yes" \
+    "$(grep -qx 'NoNewPrivileges=no' "$UNIT" && grep -qx 'PrivateTmp=no' "$UNIT" \
+       && grep -qx 'ProtectSystem=no' "$UNIT" && grep -qx 'ProtectHome=no' "$UNIT" && echo yes || echo no)"
+check "服务: daemon-reload 已调用" "yes" \
+    "$(grep -qx -- '--user daemon-reload' "$SVC/calls.log" && echo yes || echo no)"
+check "服务: enable 已调用" "yes" \
+    "$(grep -qx -- '--user enable gocryptfs-web' "$SVC/calls.log" && echo yes || echo no)"
+check "服务: restart 已调用" "yes" \
+    "$(grep -qx -- '--user restart gocryptfs-web' "$SVC/calls.log" && echo yes || echo no)"
+
+# --service-no-start：写 unit + enable，但不 start
+: > "$SVC/calls.log"
+env HOME="$SVC/home-noargs" XDG_RUNTIME_DIR="$SVC/run" SYSTEMCTL="$SVC/systemctl" SVC_LOG="$SVC/calls.log" \
+    GOCRYPTFS_UI_SERVICE=1 sh "$INSTALL" --prefix "$TMP/svc-nostart" --no-build --no-deps-check \
+    --service-no-start >/dev/null 2>&1
+UNIT2="$SVC/home-noargs/.config/systemd/user/gocryptfs-web.service"
+check "服务: --service-no-start 写了 unit" "yes" "$(exists "$UNIT2")"
+check "服务: --service-no-start 不 restart" "no" \
+    "$(grep -q -- 'restart gocryptfs-web' "$SVC/calls.log" && echo yes || echo no)"
+
+# --no-service：完全不写 unit
+env HOME="$SVC/home-noweb" XDG_RUNTIME_DIR="$SVC/run" SYSTEMCTL="$SVC/systemctl" SVC_LOG="$SVC/calls.log" \
+    GOCRYPTFS_UI_SERVICE=1 sh "$INSTALL" --prefix "$TMP/svc-nosvc" --no-build --no-deps-check \
+    --no-service >/dev/null 2>&1
+check "服务: --no-service 不写 unit" "no" \
+    "$(exists "$SVC/home-noweb/.config/systemd/user/gocryptfs-web.service")"
+
+# --no-web：没有 gocryptfs-web 时跳过服务配置
+env HOME="$SVC/home-noweb2" XDG_RUNTIME_DIR="$SVC/run" SYSTEMCTL="$SVC/systemctl" SVC_LOG="$SVC/calls.log" \
+    GOCRYPTFS_UI_SERVICE=1 sh "$INSTALL" --prefix "$TMP/svc-noweb" --no-build --no-deps-check \
+    --no-web >/dev/null 2>&1
+check "服务: --no-web 不写 unit" "no" \
+    "$(exists "$SVC/home-noweb2/.config/systemd/user/gocryptfs-web.service")"
+
+# --service-extra-args：参数进入 ExecStart
+env HOME="$SVC/home-extra" XDG_RUNTIME_DIR="$SVC/run" SYSTEMCTL="$SVC/systemctl" SVC_LOG="$SVC/calls.log" \
+    GOCRYPTFS_UI_SERVICE=1 sh "$INSTALL" --prefix "$TMP/svc-extra" --no-build --no-deps-check \
+    --service-extra-args "--trust-proxy" >/dev/null 2>&1
+check "服务: --service-extra-args 进入 ExecStart" "yes" \
+    "$(grep -q -- '^ExecStart=.*--trust-proxy$' "$SVC/home-extra/.config/systemd/user/gocryptfs-web.service" && echo yes || echo no)"
+
+# 卸载：停/禁用/删除 unit
+: > "$SVC/calls.log"
+env HOME="$SVC/home" XDG_RUNTIME_DIR="$SVC/run" SYSTEMCTL="$SVC/systemctl" SVC_LOG="$SVC/calls.log" \
+    GOCRYPTFS_UI_SERVICE=1 sh "$INSTALL" --uninstall --prefix "$PS" >/dev/null 2>&1
+check "服务: 卸载删除 user unit" "no" "$(exists "$UNIT")"
+check "服务: 卸载调用 stop" "yes" \
+    "$(grep -q -- 'stop gocryptfs-web' "$SVC/calls.log" && echo yes || echo no)"
+check "服务: 卸载调用 disable" "yes" \
+    "$(grep -q -- 'disable gocryptfs-web' "$SVC/calls.log" && echo yes || echo no)"
 
 echo ""
 echo "===== 结果 ====="

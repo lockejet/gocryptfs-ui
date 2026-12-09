@@ -118,6 +118,13 @@ there is no `lib/` directory any more), and write `VERSION` plus the install man
 print the `export PATH=…` you need to run; config and data directories follow XDG (see below),
 independent of install method.
 
+On Linux the installer also **configures and starts a systemd service by default**:
+`gocryptfs-web.service`, listening on `127.0.0.1:30032` (user-level unit for `--user`,
+system-level unit for `--system`) with `Restart=on-failure`. Skip it with `--no-service`, choose
+the scope with `--service-scope user|system`, and pass extra `gocryptfs-web` arguments with
+`--service-extra-args "--trust-proxy"` (needed behind a TLS reverse proxy). Uninstalling stops
+and removes the service before deleting files.
+
 ### ① One-liner (no source, no toolchain)
 
 ```bash
@@ -134,7 +141,7 @@ curl -LsSf .../gocryptfs-ui-install.sh | sh -s -- --user --version v0.5.0
 
 The script will: detect the architecture/libc → download the matching `tar.xz` and **verify its sha256** → install the
 single-file CLI (`shell/gocryptfs-cli.bundle`, version-matched to the TUI) from the same Release's `source.tar.gz` → run
-`--check-deps` → write the install manifest (`INSTALLED.json` / `INSTALLED.files` and `VERSION` under `share/gocryptfs-ui/install/`).
+`--check-deps` → write the install manifest (`INSTALLED.json` / `INSTALLED.files` and `VERSION` under `share/gocryptfs-ui/install/`) → **configure and start `gocryptfs-web.service`** (unless `--no-service`).
 
 > **Offline / air-gapped**: just download `gocryptfs-ui-<target>.tar.xz` from
 > [Releases](https://github.com/lockejet/gocryptfs-ui/releases), extract it, and put `gocryptfs-tui` in
@@ -174,6 +181,10 @@ make build                             # or cargo build --release
 | `--uninstall` | Uninstall exactly what the install manifest lists |
 | `--link-cli` / `--no-link-cli` | Deprecated (the CLI is always a regular file); accepted as no-ops |
 | `--no-deps-check` | Skip the post-install dependency check |
+| `--service` / `--no-service` | Configure and start the `gocryptfs-web` systemd service (default: **on**) |
+| `--service-scope user\|system\|auto` | Unit scope (default `auto`: user for `--user`, system for `--system`) |
+| `--service-extra-args ARGS` | Extra arguments for `gocryptfs-web` in the unit, e.g. `"--trust-proxy"` |
+| `--service-no-start` | Enable the unit but do not start it |
 
 Post-install self-check:
 
@@ -236,6 +247,9 @@ make uninstall PREFIX=/opt/gocryptfs-ui   # custom prefix
 > one by one, and only allows deleting paths inside the prefix; it only removes the `install/` metadata — runtime data
 > such as `backend/` in the same directory is kept. `make uninstall` deletes `$PREFIX/bin/gocryptfs-{tui,web,cli}`,
 > `$PREFIX/share/gocryptfs-ui/install/` and the legacy `$PREFIX/lib/gocryptfs-{ui,tui}/`.
+>
+> The installer first **stops, disables and removes `gocryptfs-web.service`** (both user and system scope),
+> then deletes the files. Using `--user` and `--system` on the same machine is fine: each scope has its own unit.
 >
 > If you installed 0.4.x or earlier with cargo-dist's `-installer.sh` (into `~/.cargo/bin` or `~/.local/bin`):
 > `rm -f ~/.local/bin/gocryptfs-tui ~/.cargo/bin/gocryptfs-tui`.
@@ -715,15 +729,27 @@ progress over SSE), browse the unified JSONL log, see effective paths/dependenci
 auto theme, responsive mobile layout. Vault creation/deletion wizards are not in the Web UI yet —
 use the TUI/CLI for those.
 
-**Run as a service** (system unit, recommended — same shape as rbackup-ui):
+**Run as a service** (installed and started by default — no manual step):
+
+The installer already configures and starts `gocryptfs-web.service` (user-level unit for `--user`,
+system-level unit for `--system`, both with `Restart=on-failure`). Check it with:
+
+```bash
+systemctl --user status gocryptfs-web    # --user install
+systemctl status gocryptfs-web           # --system install
+journalctl --user -u gocryptfs-web -n 50 # logs
+```
+
+Re-run the installer to change the listen address or proxy flags, e.g.
+`--service-extra-args "--listen 127.0.0.1:30032 --trust-proxy"`. Use `--service-no-start`
+(enable only), `--service-scope user|system` (force scope) or `--no-service` (no unit).
+If you need a fully custom unit, the templates in `contrib/systemd/` still work:
 
 ```bash
 sudo sed -e "s|__USER__|$USER|g" -e "s|__GROUP__|$(id -gn)|g" \
     -e "s|__HOME__|$HOME|g" contrib/systemd/gocryptfs-web.service \
   | sudo tee /etc/systemd/system/gocryptfs-web.service
 sudo systemctl daemon-reload && sudo systemctl enable --now gocryptfs-web
-# previously used the user unit? disable it first to avoid port conflicts:
-# systemctl --user disable --now gocryptfs-web
 ```
 
 > The unit deliberately ships **without** mount-namespace sandboxing (no `PrivateTmp`,

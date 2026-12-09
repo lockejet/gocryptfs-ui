@@ -115,6 +115,12 @@ gocryptfs-cli --check-deps
 并把 `VERSION` 与安装清单写到 `<prefix>/share/gocryptfs-ui/install/`；都**不修改 shell profile**，
 只打印需要执行的 `export PATH=…`；配置与数据目录遵循 XDG（见下），与安装方式无关。
 
+在 Linux 上，安装器还会**默认配置并启用 systemd 服务** `gocryptfs-web.service`（监听
+`127.0.0.1:30032`；`--user` 装用户级单元，`--system` 装系统级单元），带 `Restart=on-failure`。
+不想装服务用 `--no-service`；用 `--service-scope user|system` 强制作用域；需要给
+`gocryptfs-web` 传额外参数（例如反向代理后的 `--trust-proxy`）用
+`--service-extra-args "--trust-proxy"`。卸载时会先停止并移除服务，再删文件。
+
 ### ① 懒人模式（不需要源码、不需要工具链）
 
 ```bash
@@ -132,7 +138,7 @@ curl -LsSf .../gocryptfs-ui-install.sh | sh -s -- --user --version v0.5.0
 脚本会：判定架构/libc → 下载对应 `tar.xz` 并**校验 sha256** → 从同一 Release 的
 `source.tar.gz` 取出单文件 CLI（`shell/gocryptfs-cli.bundle`，版本与 TUI 配套）装进 `bin/`
 → 跑 `--check-deps` → 写安装清单（`share/gocryptfs-ui/install/` 下的 `INSTALLED.json` /
-`INSTALLED.files` 与 `VERSION`）。
+`INSTALLED.files` 与 `VERSION`）→ **配置并启用 `gocryptfs-web.service`**（除非 `--no-service`）。
 
 > **离线 / 内网**：直接在 [Releases](https://github.com/lockejet/gocryptfs-ui/releases)
 > 下载 `gocryptfs-ui-<target>.tar.xz`，解压后把 `gocryptfs-tui` 放到 `~/.local/bin`
@@ -172,6 +178,10 @@ make build                             # 或 cargo build --release
 | `--uninstall` | 按安装清单精确卸载 |
 | `--link-cli` / `--no-link-cli` | 已废弃（CLI 总是装成真实文件）；参数保留为兼容 no-op |
 | `--no-deps-check` | 跳过安装后的依赖检查 |
+| `--service` / `--no-service` | 配置并启用 `gocryptfs-web` 的 systemd 服务（默认**开启**） |
+| `--service-scope user\|system\|auto` | 单元作用域（默认 `auto`：`--user` → 用户级，`--system` → 系统级） |
+| `--service-extra-args ARGS` | 单元里 `gocryptfs-web` 的额外参数，例如 `"--trust-proxy"` |
+| `--service-no-start` | 只 enable 不启动服务 |
 
 安装后统一自检：
 
@@ -232,6 +242,9 @@ make uninstall PREFIX=/opt/gocryptfs-ui   # 指定前缀
 > 只允许删前缀内的路径，并且只删 `install/` 元数据、**保留**同目录下的运行期 `backend/` 等数据；
 > `make uninstall` 删除 `$PREFIX/bin/gocryptfs-{tui,web,cli}`、`$PREFIX/share/gocryptfs-ui/install/`
 > 与旧版 `$PREFIX/lib/gocryptfs-{ui,tui}/`。
+>
+> 安装器会先**停止、禁用并删除 `gocryptfs-web.service`**（用户级与系统级都尝试），再删文件。
+> 同一台机器上 `--user` 与 `--system` 可共存，各自独立单元。
 >
 > 0.4.x 及更早用 cargo-dist 的 `-installer.sh` 装过的（`~/.cargo/bin` 或 `~/.local/bin`）：
 > `rm -f ~/.local/bin/gocryptfs-tui ~/.cargo/bin/gocryptfs-tui`。
@@ -708,15 +721,27 @@ gocryptfs-web user delete alice
 生效路径/依赖查看、亮/暗/跟随系统主题、手机自适应布局。**创建/删除加密卷的向导暂未进入 Web UI**，
 请用 TUI/CLI 完成。
 
-**作为服务常驻**（系统级 systemd，推荐；与 rbackup-ui 同一套骨架）：
+**作为服务常驻**（安装即配置好并启动，无需手工步骤）：
+
+安装器已经配置并启用了 `gocryptfs-web.service`（`--user` 为用户级单元，`--system` 为系统级单元，
+均带 `Restart=on-failure`）。查看状态：
+
+```bash
+systemctl --user status gocryptfs-web    # --user 安装
+systemctl status gocryptfs-web           # --system 安装
+journalctl --user -u gocryptfs-web -n 50 # 看日志
+```
+
+要改监听地址或反向代理参数，重跑安装器即可，例如
+`--service-extra-args "--listen 127.0.0.1:30032 --trust-proxy"`。只想 enable 不启动用
+`--service-no-start`；强制作用域用 `--service-scope user|system`；完全不要服务用 `--no-service`。
+需要完全自定义单元时，`contrib/systemd/` 里的模板仍可使用：
 
 ```bash
 sudo sed -e "s|__USER__|$USER|g" -e "s|__GROUP__|$(id -gn)|g" \
     -e "s|__HOME__|$HOME|g" contrib/systemd/gocryptfs-web.service \
   | sudo tee /etc/systemd/system/gocryptfs-web.service
 sudo systemctl daemon-reload && sudo systemctl enable --now gocryptfs-web
-# 之前用过用户级单元？先停用，避免抢端口：
-# systemctl --user disable --now gocryptfs-web
 ```
 
 > 该单元**刻意不带 mount-namespace 沙箱**（`PrivateTmp`/`ProtectSystem`/`NoNewPrivileges` 等）：

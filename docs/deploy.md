@@ -19,9 +19,18 @@ CSRF 同源校验、限流/审计客户端 IP 都能自动正确。
 ## 1. 安装
 
 ```sh
-curl -fsSL https://github.com/lockejet/gocryptfs-ui/releases/latest/download/gocryptfs-ui-install.sh | bash
-# 或从源码：make install
+# 安装二进制 + 单文件 CLI + 系统级 systemd 服务（默认启用）
+curl -fsSL https://github.com/lockejet/gocryptfs-ui/releases/latest/download/gocryptfs-ui-install.sh \
+  | sudo bash -s -- --system --service-extra-args "--trust-proxy"
+
+# 用户级安装（~/.local，服务为用户级单元）
+curl -fsSL https://github.com/lockejet/gocryptfs-ui/releases/latest/download/gocryptfs-ui-install.sh \
+  | bash -s -- --user --service-extra-args "--trust-proxy"
+# 或从源码：sudo make install-system + 同一套服务参数
 ```
+
+安装器会按作用域把 `gocryptfs-web.service` 写到 `/etc/systemd/system/`（`--system`）
+或 `~/.config/systemd/user/`（`--user`），并 `enable --now`。
 
 安装后 `~/.local/bin/` 下是三个真实文件：`gocryptfs-tui`、`gocryptfs-web`、
 `gocryptfs-cli`（单文件 bash 后端；TUI/Web 二进制也会内嵌一份，运行期释放到
@@ -45,9 +54,18 @@ openssl rand -base64 32 > ~/.config/gocryptfs-ui/web.token
 chmod 600 ~/.config/gocryptfs-ui/web.token ~/.config/gocryptfs-ui/web.auth 2>/dev/null || true
 ```
 
-## 3. systemd（单一进程来源）
+## 3. systemd（单一进程来源，安装器已默认配置）
 
-仓库自带模板 `contrib/systemd/gocryptfs-web.service`：
+安装器默认已经完成这一步。**跳过本节**即可；只在需要自定义单元时手工处理。
+
+改参数（端口、`--trust-proxy` 等）最省事的方式是重跑安装器：
+
+```sh
+curl -fsSL https://github.com/lockejet/gocryptfs-ui/releases/latest/download/gocryptfs-ui-install.sh \
+  | sudo bash -s -- --system --service-extra-args "--trust-proxy"
+```
+
+或使用仓库自带模板 `contrib/systemd/gocryptfs-web.service` 手工覆盖：
 
 ```sh
 cd /path/to/gocryptfs-ui
@@ -141,3 +159,20 @@ ExecStart 加 `--web-trust-proxy` 即可。两边差异只在参数名
 | 挂载/卸载失败（EPERM） | 单元带了 mount-namespace 沙箱或 NoNewPrivileges，见第 3 节 |
 | SSE 日志卡住 | Nginx 未关缓冲：`proxy_buffering off; proxy_read_timeout 3600s;` |
 | 端口被占用 | 旧用户级单元/手动进程残留，见第 3 节清理 |
+
+## 8. 卸载
+
+安装器会**先停止并移除 `gocryptfs-web.service`（用户级与系统级都尝试）**，再按清单删除文件：
+
+```sh
+# 系统级
+curl -fsSL https://github.com/lockejet/gocryptfs-ui/releases/latest/download/gocryptfs-ui-install.sh \
+  | sudo bash -s -- --system --uninstall
+
+# 用户级
+curl -fsSL https://github.com/lockejet/gocryptfs-ui/releases/latest/download/gocryptfs-ui-install.sh \
+  | bash -s -- --user --uninstall
+```
+
+配置 / 数据 / 状态目录不会删除；彻底清理需自行
+`rm -rf ~/.config/gocryptfs-ui ~/.local/share/gocryptfs-ui ~/.local/state/gocryptfs-ui`。
