@@ -2,7 +2,7 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
-## [0.9.1] - 2026-11-08
+## [0.10.0] - 2026-12-09
 
 **安装 / Install** — 用户级装到 `~/.local/bin`（默认，无需 sudo），系统级加 `--system` 装到 `/usr/local/bin`：
 
@@ -13,15 +13,22 @@ curl -LsSf https://github.com/lockejet/gocryptfs-ui/releases/latest/download/goc
 
 预编译包（x86_64/aarch64 glibc、x86_64 musl）、`source.tar.gz` 与 sha256 校验和见下方 Assets；git clone 与源码编译两种方式见 [README](https://github.com/lockejet/gocryptfs-ui#installation)。
 
+### Features
+- `install.sh` now configures and starts a systemd service by default:
+  `gocryptfs-web.service`, listening on `127.0.0.1:30032` (user-level unit for `--user`,
+  system-level unit for `--system`). `--uninstall` stops, disables and removes it first.
+  New options: `--no-service`, `--service-scope user|system`, `--service-extra-args`,
+  `--service-no-start`.
+
+## [0.9.1] - 2026-11-08
+
 ### Bug Fixes
 - 从 0.8.x 升级时清理悬空 gocryptfs-cli 符号链接 (install)
-- 修复从 0.8.x 升级时安装失败（`cp: not writing through dangling symlink`）：
-  旧版 `bin/gocryptfs-cli` 是指向 `lib/gocryptfs-ui/gocryptfs-cli` 的符号链接，
-  新版安装器清理旧 `lib/` 后再复制会命中悬空链接。现在复制前先删除旧链接，
-  并新增"旧布局升级"回归测试（模拟 0.8 布局 + 悬空链接）。
+
 
 ### Documentation
 - Systemd 系统级单元 + Nginx 域名/IP:端口双入口模板 (deploy)
+- 更新 CHANGELOG
 
 ## [0.9.0] - 2026-11-08
 
